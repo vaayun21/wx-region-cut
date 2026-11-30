@@ -106,9 +106,18 @@ function jsonResponse(statusCode, body) {
 }
 
 /**
+ * Reads the whole body now, so a connection that drops mid-file is retried
+ * (and stays under the same time limit) instead of failing the whole run.
+ */
+async function withBody(res) {
+  const body = await res.arrayBuffer()
+  return { ok: res.ok, status: res.status, headers: res.headers, arrayBuffer: async () => body }
+}
+
+/**
  * Fetch with timeout, user-agent, and polite retry backoff.
  */
-async function fetchWithRetry(url, { method = 'GET', retries = 3, timeoutMs = 60000, userAgent, fetchImpl }) {
+export async function fetchWithRetry(url, { method = 'GET', retries = 3, timeoutMs = 60000, userAgent, fetchImpl }) {
   let lastError = null
   for (let attempt = 0; attempt <= retries; attempt++) {
     if (attempt > 0) {
@@ -122,8 +131,9 @@ async function fetchWithRetry(url, { method = 'GET', retries = 3, timeoutMs = 60
         headers: { 'User-Agent': userAgent },
         signal: controller.signal,
       })
+      const done = res.ok && method !== 'HEAD' ? await withBody(res) : res
       clearTimeout(timer)
-      return res
+      return done
     } catch (e) {
       clearTimeout(timer)
       lastError = e

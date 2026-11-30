@@ -58,7 +58,16 @@ function sleep(ms) {
 const ECMWF_BASE = 'https://data.ecmwf.int/forecasts'
 const KEEP_CYCLES = 2
 
-async function fetchWithRetry(url, range, fetchImpl, maxRetries = 3) {
+/**
+ * Reads the whole body now, so a connection that drops mid-file is retried
+ * (and stays under the same time limit) instead of failing the whole run.
+ */
+async function withBody(res) {
+  const body = await res.arrayBuffer()
+  return { ok: res.ok, status: res.status, headers: res.headers, arrayBuffer: async () => body }
+}
+
+export async function fetchWithRetry(url, range, fetchImpl, maxRetries = 3) {
   let attempt = 0
   while (attempt <= maxRetries) {
     try {
@@ -71,11 +80,14 @@ async function fetchWithRetry(url, range, fetchImpl, maxRetries = 3) {
       const timeoutId = setTimeout(() => controller.abort(), 60000)
 
       const res = await fetchImpl(url, { headers, signal: controller.signal })
-      clearTimeout(timeoutId)
 
       if (res.ok || res.status === 206) {
-        return res
+        // the 0-0 request only asks whether the file exists; its body is never read
+        const done = range === '0-0' ? res : await withBody(res)
+        clearTimeout(timeoutId)
+        return done
       }
+      clearTimeout(timeoutId)
       if (res.status === 404 || res.status === 403) return res
     } catch (err) {
       if (attempt === maxRetries) throw err
