@@ -193,7 +193,10 @@ jobs:
     if: ${{ always() }}
     runs-on: ubuntu-latest
     steps:
+      # A run that waited in the queue must start from the newest main, not from its own older commit.
       - uses: actions/checkout@v4.2.2
+        with:
+          ref: main
 
       - name: Keep the workflow enabled
         env:
@@ -204,14 +207,14 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          if [ "$(date -u +%d)" = "01" ]; then
+          if [ "$(date -u +%d)" = "01" ] && ! grep -q "^$(date -u +%Y-%m)" keepalive.txt 2>/dev/null; then
             date -u +"%Y-%m-%dT%H:%M:%SZ" > keepalive.txt
             git config user.name "github-actions[bot]"
             git config user.email "github-actions[bot]@users.noreply.github.com"
             git add keepalive.txt
             if ! git diff --cached --quiet; then
               git commit -m "Keep the scheduled job active"
-              git push
+              git pull --rebase origin main && git push origin HEAD:main
             fi
           fi
 
