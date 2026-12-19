@@ -67,8 +67,24 @@ async function withBody(res) {
   return { ok: res.ok, status: res.status, headers: res.headers, arrayBuffer: async () => body }
 }
 
-export async function fetchWithRetry(url, range, fetchImpl, maxRetries = 3) {
+// ECMWF's own copy of the same open-data files, same paths, same licence.
+// Used only when data.ecmwf.int keeps refusing or failing a request.
+const ECMWF_MIRROR_BASE = 'https://ecmwf-forecasts.s3.eu-central-1.amazonaws.com'
+
+function mirrorUrlFor(url) {
+  return url.startsWith(`${ECMWF_BASE}/`) ? ECMWF_MIRROR_BASE + url.slice(ECMWF_BASE.length) : null
+}
+
+function retryDelayMs(res, attempt) {
+  const header = res?.headers?.get?.('retry-after')
+  const seconds = header != null ? Number(header) : NaN
+  if (Number.isFinite(seconds) && seconds >= 0) return Math.min(seconds, 120) * 1000
+  return Math.min(Math.pow(2, attempt) * 2000, 60000)
+}
+
+async function fetchOnce(url, range, fetchImpl, maxRetries) {
   let attempt = 0
+  let last = null
   while (attempt <= maxRetries) {
     try {
       const headers = {
@@ -79,21 +95,61 @@ export async function fetchWithRetry(url, range, fetchImpl, maxRetries = 3) {
       const controller = new AbortController()
       const timeoutId = setTimeout(() => controller.abort(), 60000)
 
-      const res = await fetchImpl(url, { headers, signal: controller.signal })
-
-      if (res.ok || res.status === 206) {
-        // the 0-0 request only asks whether the file exists; its body is never read
-        const done = range === '0-0' ? res : await withBody(res)
+      try {
+        const res = await fetchImpl(url, { headers, signal: controller.signal })
+        if (res.ok || res.status === 206) {
+          // the 0-0 request only asks whether the file exists; its body is never read
+          return range === '0-0' ? res : await withBody(res)
+        }
+        last = res
+        if (res.status === 404 || res.status === 403) return res
+      } finally {
         clearTimeout(timeoutId)
-        return done
       }
-      clearTimeout(timeoutId)
-      if (res.status === 404 || res.status === 403) return res
     } catch (err) {
-      if (attempt === maxRetries) throw err
+      last = { ok: false, status: 0, error: err?.message || String(err) }
     }
     attempt++
-    await sleep(Math.pow(2, attempt) * 1000)
+    if (attempt <= maxRetries) await sleep(retryDelayMs(last, attempt))
+  }
+  return last
+}
+
+/**
+ * Fetch from data.ecmwf.int with retries (honouring Retry-After), then from
+ * ECMWF's mirror when the main site still refuses or fails. Always returns a
+ * response-like object, never undefined, so a caller can say why it stopped.
+ */
+export async function fetchWithRetry(url, range, fetchImpl, maxRetries = 5) {
+  const first = await fetchOnce(url, range, fetchImpl, maxRetries)
+  if (first && (first.ok || first.status === 206 || first.status === 404)) return first
+  const mirror = mirrorUrlFor(url)
+  if (!mirror) return first
+  const second = await fetchOnce(mirror, range, fetchImpl, 2)
+  if (second && (second.ok || second.status === 206)) {
+    console.error(`[ECMWF] main site gave ${describe(first)} for ${url}; used the mirror`)
+    return second
+  }
+  return first
+}
+
+function describe(res) {
+  if (!res) return 'no answer'
+  if (res.error) return `error ${res.error}`
+  return `HTTP ${res.status}`
+}
+
+async function fetchIndexWithRetry(cycleUtc, step, fetchImpl) {
+  const dateStr = `${cycleUtc.slice(0, 4)}${cycleUtc.slice(5, 7)}${cycleUtc.slice(8, 10)}`
+  const runStr = cycleUtc.slice(11, 13)
+  const url = `${ECMWF_BASE}/${dateStr}/${runStr}z/ifs/0p25/oper/${dateStr}${runStr}0000-${step}h-oper-fc.index`
+  const res = await fetchWithRetry(url, null, fetchImpl)
+  if (!res || !res.ok) return { entries: null, why: `index for step ${step}: ${describe(res)}` }
+  try {
+    const text = new TextDecoder().decode(await res.arrayBuffer())
+    return { entries: text.split('\n').filter(Boolean).map((line) => JSON.parse(line)), why: null }
+  } catch (err) {
+    return { entries: null, why: `index for step ${step}: unreadable (${err?.message || err})` }
   }
 }
 
@@ -137,6 +193,8 @@ export async function refreshCycle(pack, fetchImpl) {
   let gust3ExtraRequests = 0
   const convertedFiles = []
   let cycleOk = true
+  let stopReason = null
+  const skipped = []
 
   // Track fields required across all steps
   const seenFields = new Set()
@@ -144,9 +202,10 @@ export async function refreshCycle(pack, fetchImpl) {
   let lastCp = null
 
   for (const step of steps) {
-    const indexEntries = await fetchEcmwfIndex(cycleUtc, step, fetchImpl)
+    const { entries: indexEntries, why: indexWhy } = await fetchIndexWithRetry(cycleUtc, step, fetchImpl)
     totalRequests++
     if (!indexEntries) {
+      stopReason = indexWhy
       cycleOk = false; break
     }
 
@@ -199,7 +258,7 @@ export async function refreshCycle(pack, fetchImpl) {
          if (!entry) continue
 
          const prevStep = step - 3
-         const prevIndexEntries = await fetchEcmwfIndex(cycleUtc, prevStep, fetchImpl)
+         const { entries: prevIndexEntries } = await fetchIndexWithRetry(cycleUtc, prevStep, fetchImpl)
          totalRequests++
          const prevEntry = prevIndexEntries?.find(e => e.param === ECMWF_GUST3_PARAM && e.levtype === levTypeKey)
          if (!prevEntry) continue
@@ -239,7 +298,10 @@ export async function refreshCycle(pack, fetchImpl) {
          await sleep(1000)
          const gribRes = await fetchWithRetry(t._url ?? grib2Url, range, fetchImpl)
          totalRequests++
-         if (!gribRes || !gribRes.ok) continue
+         if (!gribRes || !gribRes.ok) {
+           skipped.push(`${fieldMap.id} step ${step}: ${describe(gribRes)}`)
+           continue
+         }
 
          const buf = new Uint8Array(await gribRes.arrayBuffer())
          totalBytes += buf.length
@@ -334,6 +396,7 @@ export async function refreshCycle(pack, fetchImpl) {
     }
 
     if (!seenFields.has('wind10') || !seenFields.has('temp2')) {
+      stopReason = `step ${step} has no ${!seenFields.has('wind10') ? '10 m wind' : '2 m temperature'}`
       cycleOk = false
       break
     }
@@ -341,7 +404,15 @@ export async function refreshCycle(pack, fetchImpl) {
     for (const f of stepFiles) convertedFiles.push(f)
   }
 
-  if (!cycleOk || convertedFiles.length === 0) return
+  if (skipped.length) {
+    console.error(`[ECMWF] ${skipped.length} downloads failed: ${skipped.slice(0, 20).join('; ')}`)
+  }
+  if (!cycleOk || convertedFiles.length === 0) {
+    console.error(
+      `[ECMWF] Cycle ${cycleUtc} not built after ${totalRequests} requests: ${stopReason ?? 'no fields converted'}`,
+    )
+    return
+  }
 
   // If subsequent steps produced rain3/conv3/thundr but step 0 lacks them,
   // synthesize zero-filled step 0 entries for consistency.

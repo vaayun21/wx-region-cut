@@ -13,6 +13,7 @@ import { fileURLToPath } from 'node:url'
 import { createWxPack } from '../server/wxPack.mjs'
 import {
   refreshCycle,
+  fetchWithRetry,
   ECMWF_DEFAULT_MAX_STEP,
   ECMWF_MAX_AVAILABLE_STEP,
 } from '../server/wxPackEcmwf.mjs'
@@ -77,7 +78,9 @@ export async function probeCycleComplete(cycleUtc, fetchImpl) {
   const runStr = cycleUtc.slice(11, 13)
   const url = `${ECMWF_BASE}/${dateStr}/${runStr}z/ifs/0p25/oper/${dateStr}${runStr}0000-${probeStep}h-oper-fc.grib2`
   try {
-    const res = await fetchWithTimeout(fetchImpl, url, { headers: { Range: 'bytes=0-0' } })
+    // Same retries and mirror as the build, so a refused probe does not make
+    // the run fall back to an older cycle that is already published.
+    const res = await fetchWithRetry(url, '0-0', fetchImpl)
     return Boolean(res && (res.ok || res.status === 206))
   } catch {
     return false
