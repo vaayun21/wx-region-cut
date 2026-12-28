@@ -64,7 +64,7 @@ jobs:
     needs: decide
     if: ${{ needs.decide.outputs.models != '[]' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 120
+    timeout-minutes: 180
     strategy:
       fail-fast: false
       matrix:
